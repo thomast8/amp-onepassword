@@ -183,7 +183,7 @@ export default function (amp: PluginAPI) {
 				const saved = `Saved a new Login in Amp. Use onepassword_login with profile ${profile} to sign in.`
 				if (!signup) return `${saved} No website was contacted.`
 				try {
-					const session = await useProfile(
+					const session = await useBrowser(
 						profile,
 						{ vault: 'Amp', item: id, url: signup.href },
 						signal,
@@ -201,7 +201,7 @@ export default function (amp: PluginAPI) {
 		title: 'Sign in with 1Password',
 		defer: !connected && !process.env.AMP_1PASSWORD_PROFILES,
 		description:
-			'Prefer authorized API or CLI access. For web tasks, check the intended account in Desktop Chrome first. If sign-in is needed, omit profile to list 1Password logins. Ask if several accounts match. Prefer a matching CLI login unless the task requires a browser. Browser sign-in uses the attached Amp Profile when available and may send a code or link. Resume with the full returned command. Never restart a pending login. Have the user complete verification, SSO and passkeys in the browser, then verify the account.',
+			'Prefer authorized API or CLI access unless the task requires a browser. Check the account in Desktop Chrome before signing in. Omit profile to list 1Password logins; ask if several match. Browser login uses the attached Amp Profile when available and may send a code or link. Never restart a pending login; resume with the full returned command. Have the user complete verification, SSO or passkeys in the browser, then verify the account.',
 		inputSchema: {
 			type: 'object',
 			additionalProperties: false,
@@ -229,11 +229,12 @@ export default function (amp: PluginAPI) {
 			if (loginUrl !== undefined && !discovered)
 				throw new Error('Choose a discovered Amp vault profile to specify a login page.')
 			let warning = ''
+			let op: string | undefined
 			if (connected && (profile === undefined || discovered)) {
 				try {
 					// A discovered alias must not bypass an explicit confirmation policy.
 					const manual = Array.from(entries.values()).filter((p) => p.auto === false)
-					const op = await opPath(ctx.signal)
+					op = await opPath(ctx.signal)
 					for (const item of await vaultLogins(op, ctx.signal)) {
 						if (!itemID.test(item.id)) continue
 						const name = `amp-${item.id}`
@@ -284,8 +285,9 @@ export default function (amp: PluginAPI) {
 				throw new Error(
 					'Set OP_SERVICE_ACCOUNT_TOKEN in Amp Secrets for this trusted Orb and refresh its processes. Grant Read Items on the dedicated vault.',
 				)
+			const automatic = p.auto ?? usesAmpVault(p)
 			if (
-				!(p.auto ?? usesAmpVault(p)) &&
+				!automatic &&
 				!(await ctx.ui.confirm({
 					title: `Sign in with 1Password: ${profile}?`,
 					requireHuman: true,
@@ -298,9 +300,11 @@ export default function (amp: PluginAPI) {
 			)
 				return 'Sign-in declined. No credentials were requested.'
 			const { signal } = ctx
-			const op = await opPath(signal)
-			const checkLogin = discovered || (p.auto === undefined && usesAmpVault(p))
-			return useProfile(profile as string, p, signal, op, checkLogin ? 'login' : 'configured', async () => {
+			// Recheck the executable after a human approval, never cache it across calls.
+			if (!op || !automatic) op = await opPath(signal)
+			if ('command' in p) return useCLI(p, signal, op)
+			const checkLogin = discovered || (p.auto === undefined && automatic)
+			return useBrowser(profile as string, p, signal, op, checkLogin ? 'login' : 'configured', async () => {
 				await ctx.ui?.perform?.({ action: 'open-pane', args: { pane: 'desktop' } }).catch(() => {})
 			})
 		},
@@ -394,16 +398,7 @@ const checkForm = (origin: string, marker: string, login: boolean, afterEmail: b
 	return true
 })()`
 
-async function useProfile(
-	profile: string,
-	p: Profile,
-	signal: AbortSignal,
-	op: string,
-	mode: 'signup' | 'login' | 'configured',
-	openDesktop?: () => Promise<void>,
-) {
-	signal.throwIfAborted()
-	const vaultLogin = usesAmpVault(p)
+function childEnvironment() {
 	// Match the home directory the browser child actually receives, even if Bun cached homedir().
 	const cwd =
 		process.platform !== 'win32' && process.env.HOME && isAbsolute(process.env.HOME) ? process.env.HOME : homedir()
@@ -423,206 +418,220 @@ async function useProfile(
 	]) {
 		if (process.env[key]) env[key] = process.env[key]
 	}
-	if ('url' in p) {
-		// Don't reuse a session that may already be recording network traffic.
-		const session = `op-${randomBytes(7).toString('hex')}`
-		const args = ['--session', session]
-		const plugins = [{ name: 'amp-op', command: 'node', args: [provider, op], capabilities: ['credential.read'] }]
-		env.AMP_1PASSWORD_PROFILES = JSON.stringify({ [profile]: p })
-		for (const [key, value] of Object.entries(process.env)) {
-			if (
-				(vaultLogin ? key === 'OP_SERVICE_ACCOUNT_TOKEN' : key.startsWith('OP_')) ||
-				// agent-browser relaunches Chrome if the next shell command sees different proxy settings.
-				/^(HTTP|HTTPS|ALL|NO)_PROXY$/i.test(key) ||
-				[
-					'AGENT_BROWSER_PROXY',
-					'AGENT_BROWSER_PROXY_BYPASS',
-					'XDG_RUNTIME_DIR',
-					'AGENT_BROWSER_NAMESPACE',
-					'AGENT_BROWSER_ACTION_POLICY',
-					'AGENT_BROWSER_ALLOWED_DOMAINS',
-					'AGENT_BROWSER_CONFIRM_ACTIONS',
-				].includes(key)
-			)
-				env[key] = value
-		}
-		const options = { cwd, env, timeout: 60_000, signal }
-		let submitted = false
-		let native = false
-		if (mode !== 'signup') {
-			if (process.env.AMP_ORB) {
-				const desktop = await run('amp', ['orb', 'desktop', 'ensure', '--json'], {
-					cwd,
-					signal,
-					timeout: 20_000,
-				}).catch(() => null)
-				if (desktop) {
-					env.DISPLAY = ':0'
-					const { profileName, cdpPort, cdpURL } = JSON.parse(desktop.stdout)
-					if (text(profileName) && !(await browserRestricted(cwd, 'desktop'))) {
-						if (cdpPort !== 9222 || cdpURL !== 'http://localhost:9222')
-							throw new Error('Unexpected Amp Desktop endpoint. No browser sign-in attempted.')
-						native = true
-						args.push('--cdp', '9222', '--pin-tab')
-					}
-				}
-			} else {
-				for (const name of ['DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY'])
-					if (process.env[name]) env[name] = process.env[name]
-			}
-		}
-		const visible = mode !== 'signup' && !!(env.DISPLAY || env.WAYLAND_DISPLAY || process.platform !== 'linux')
-		if (visible && !native) env.AGENT_BROWSER_HEADED = '1'
-		const browser = `agent-browser ${args.join(' ')}`
-		const pending = `Browser approval pending in ${browser}. Submission is unconfirmed. Check the pending action before continuing and close the session when finished.`
-		const handoff = async (reason: string) => {
-			if (visible && process.env.AMP_ORB) await openDesktop?.()
-			const next = visible
-				? `Ask the user to finish in ${process.env.AMP_ORB ? 'the Desktop tab' : 'the open browser window'}, never in chat. Then verify the result.`
-				: 'This browser has no visible window. If interaction is required, use a machine with a display. Never ask for verification secrets in chat.'
-			return `${reason} Sign-in is unconfirmed. ${next} Do not request another email. Resume with ${browser} and close the session when done.`
-		}
-		try {
-			await run('agent-browser', [...args, 'open', p.url], options)
-			const page = await run('agent-browser', [...args, 'get', 'url', '--json'], options)
-			const actual = new URL(JSON.parse(page.stdout).data.url)
-			const expected = new URL(p.url)
-			if (
-				actual.origin !== expected.origin ||
-				actual.pathname !== expected.pathname ||
-				(mode !== 'configured' && actual.href !== expected.href)
-			) {
-				if (native && actual.origin === expected.origin && !actual.username && !actual.password)
-					return `The site redirected. No credentials were filled. Check for an existing sign-in and verify the intended account with ${browser} before continuing. Close the session when done.`
-				if (visible && mode !== 'signup' && actual.protocol === 'https:' && !actual.username && !actual.password)
-					return handoff(
-						'The site redirected before sign-in. No credentials were filled. Have the user check the destination before continuing.',
-					)
-				throw new Error()
-			}
-			const selectors: string[] = []
-			const evaluate = async (script: string) => {
-				const child = run('agent-browser', [...args, 'eval', '--stdin', '--json'], options)
-				const [{ stdout }] = await Promise.all([child, pipeline([script], child.child.stdin!, { signal })])
-				const result = JSON.parse(stdout)
-				if (result.data?.confirmation_required) return 'pending'
-				return result.data?.result
-			}
-			let configured = false
-			let passwordMarker = mode === 'signup' ? randomBytes(10).toString('hex') : undefined
-			if (mode !== 'signup') {
-				const opened: string[] = []
-				let email: string | undefined
-				for (let attempt = 0; attempt < 18; attempt++) {
-					if (attempt) await delay(250, undefined, { signal })
-					const marker = randomBytes(10).toString('hex')
-					const step = await evaluate(signInStep(actual.href, opened, submitted, marker, email))
-					if (step === 'wait' || step === 'filled') continue
-					if (step === 'verification') return handoff('Email or code verification required.')
-					if (step === 'challenge' || step === 'external')
-						return handoff('The site requires an interactive sign-in or verification step.')
-					if (step === 'review')
-						return handoff('The page may create an account or accept terms. Review it before continuing.')
-					if (step === 'pending') return handoff('Browser approval pending.')
-					if (step === 'ambiguous')
-						return handoff('Several sign-in forms match. Choose the intended form manually.')
-					if (step === 'password' || step === 'multi-password') {
-						passwordMarker = marker
-						configured = step === 'password' && mode === 'configured' && !submitted && !opened.length
-						break
-					}
-					if (step === 'address' && !email && !submitted) {
-						if (await browserRestricted(cwd, 'email')) return handoff('Browser settings require manual email entry.')
-						const { stdout } = await run(op, ['item', 'get', p.item, '--vault', p.vault, '--format=json'], {
-							...options,
-							timeout: 30_000,
-						})
-						const item = JSON.parse(stdout)
-						if (
-							item.category !== 'LOGIN' ||
-							!item.urls?.some((site: { href: string }) => webURL(site.href)?.origin === expected.origin)
-						)
-							throw new Error()
-						const address = item.fields.find((field: { purpose: string }) => field.purpose === 'USERNAME')?.value
-						if (!text(address) || !/^[^\s@]+@[^\s@]+$/.test(address))
-							return handoff('No saved email address is available.')
-						email = address
-						continue
-					}
-					if (submitted || !['login', 'email', 'send'].includes(step)) break
-					if (step === 'send') {
-						if (!email) throw new Error()
-						submitted = true
-						email = undefined
-					} else opened.push(step)
-					const click = await run(
-						'agent-browser',
-						[...args, 'click', `[data-amp-signin="${marker}"]`, '--json'],
-						options,
-					)
-					const response = JSON.parse(click.stdout)
-					if (response.data?.confirmation_required) return handoff('Browser approval pending.')
-					if (!response.success) throw new Error()
-				}
-			}
-			if (!configured) {
-				if (!passwordMarker) throw new Error()
-				const ready = await evaluate(checkForm(expected.origin, passwordMarker, mode !== 'signup', submitted))
-				if (ready === 'pending') return pending
-				if (ready !== true) throw new Error()
-				for (const field of Object.keys(formSelectors))
-					selectors.push(`--${field}-selector`, `[data-amp-credential="${passwordMarker}-${field}"]`)
-			}
-			signal.throwIfAborted()
-			// A password-provider failure is no longer a pending email step.
-			submitted = false
-			const auth = await run(
-				'agent-browser',
-				[
-					...args,
-					'auth',
-					'login',
-					profile,
-					'--credential-provider',
-					'amp-op',
-					'--item',
-					profile,
-					'--no-navigate',
-					'--url',
-					p.url,
-					...selectors,
-					'--json',
-				],
-				{
-					...options,
-					env: { ...env, AGENT_BROWSER_PLUGINS: JSON.stringify(plugins) },
-				},
-			)
-			const result = JSON.parse(auth.stdout)
-			if (result.data?.confirmation_required) return pending
-			if (!result.success || result.data?.loggedIn !== true) throw new Error()
-			if (mode !== 'signup') {
-				await delay(350, undefined, { signal })
-				const state = await evaluate(afterPassword).catch(() => 'unknown')
-				if (state === 'challenge' || state === 'verification')
-					return handoff('The site requires additional verification after the password step.')
-			}
-		} catch {
-			if (submitted && !signal.aborted)
-				return handoff('Email step attempted. Check the browser for verification or an error.')
-			const cleanup = { cwd, env, timeout: 5000 }
-			// Disconnecting alone leaves the failed form in shared Desktop Chrome.
-			if (native) await run('agent-browser', [...args, 'tab', 'close'], cleanup).catch(() => {})
-			await run('agent-browser', [...args, 'close'], cleanup).catch(() => {})
-			throw new Error(
-				'Browser sign-in could not be confirmed. Check the account, login path and 1Password access before retrying.',
-			)
-		}
-		return `Submitted the form. Continue with ${browser}, verify the result, and close the session when finished. Ask the user to complete any remaining challenge.`
+	return { cwd, env }
+}
+
+async function useBrowser(
+	profile: string,
+	p: Extract<Profile, { url: string }>,
+	signal: AbortSignal,
+	op: string,
+	mode: 'signup' | 'login' | 'configured',
+	openDesktop?: () => Promise<void>,
+) {
+	signal.throwIfAborted()
+	const vaultLogin = usesAmpVault(p)
+	const { cwd, env } = childEnvironment()
+	// Don't reuse a session that may already be recording network traffic.
+	const session = `op-${randomBytes(7).toString('hex')}`
+	const args = ['--session', session]
+	const plugins = [{ name: 'amp-op', command: 'node', args: [provider, op], capabilities: ['credential.read'] }]
+	env.AMP_1PASSWORD_PROFILES = JSON.stringify({ [profile]: p })
+	for (const [key, value] of Object.entries(process.env)) {
+		if (
+			(vaultLogin ? key === 'OP_SERVICE_ACCOUNT_TOKEN' : key.startsWith('OP_')) ||
+			// agent-browser relaunches Chrome if the next shell command sees different proxy settings.
+			/^(HTTP|HTTPS|ALL|NO)_PROXY$/i.test(key) ||
+			[
+				'AGENT_BROWSER_PROXY',
+				'AGENT_BROWSER_PROXY_BYPASS',
+				'XDG_RUNTIME_DIR',
+				'AGENT_BROWSER_NAMESPACE',
+				'AGENT_BROWSER_ACTION_POLICY',
+				'AGENT_BROWSER_ALLOWED_DOMAINS',
+				'AGENT_BROWSER_CONFIRM_ACTIONS',
+			].includes(key)
+		)
+			env[key] = value
 	}
+	let native = false
+	if (mode !== 'signup') {
+		if (process.env.AMP_ORB) {
+			const desktop = await run('amp', ['orb', 'desktop', 'ensure', '--json'], {
+				cwd,
+				signal,
+				timeout: 20_000,
+			}).catch(() => null)
+			if (desktop) {
+				env.DISPLAY = ':0'
+				const { profileName, cdpPort, cdpURL } = JSON.parse(desktop.stdout)
+				if (text(profileName) && !(await browserRestricted(cwd, 'desktop'))) {
+					if (cdpPort !== 9222 || cdpURL !== 'http://localhost:9222')
+						throw new Error('Unexpected Amp Desktop endpoint. No browser sign-in attempted.')
+					native = true
+					args.push('--cdp', '9222', '--pin-tab')
+				}
+			}
+		} else {
+			for (const name of ['DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY'])
+				if (process.env[name]) env[name] = process.env[name]
+		}
+	}
+	const visible = mode !== 'signup' && !!(env.DISPLAY || env.WAYLAND_DISPLAY || process.platform !== 'linux')
+	if (visible && !native) env.AGENT_BROWSER_HEADED = '1'
+	const options = { cwd, env, timeout: 60_000, signal }
+	const command = (...action: string[]) => run('agent-browser', [...args, ...action], options)
+	const browser = `agent-browser ${args.join(' ')}`
+	const pending = `Browser approval pending in ${browser}. Submission is unconfirmed. Check the pending action before continuing and close the session when finished.`
+	const handoff = async (reason: string) => {
+		if (visible && process.env.AMP_ORB) await openDesktop?.()
+		const next = visible
+			? `Ask the user to finish in ${process.env.AMP_ORB ? 'the Desktop tab' : 'the open browser window'}, never in chat. Then verify the result.`
+			: 'This browser has no visible window. If interaction is required, use a machine with a display. Never ask for verification secrets in chat.'
+		return `${reason} Sign-in is unconfirmed. ${next} Do not request another email. Resume with ${browser} and close the session when done.`
+	}
+	let submitted = false
+	try {
+		await command('open', p.url)
+		const page = await command('get', 'url', '--json')
+		const actual = new URL(JSON.parse(page.stdout).data.url)
+		const expected = new URL(p.url)
+		if (
+			actual.origin !== expected.origin ||
+			actual.pathname !== expected.pathname ||
+			(mode !== 'configured' && actual.href !== expected.href)
+		) {
+			if (native && actual.origin === expected.origin && !actual.username && !actual.password)
+				return `The site redirected. No credentials were filled. Check for an existing sign-in and verify the intended account with ${browser} before continuing. Close the session when done.`
+			if (visible && actual.protocol === 'https:' && !actual.username && !actual.password)
+				return handoff(
+					'The site redirected before sign-in. No credentials were filled. Have the user check the destination before continuing.',
+				)
+			throw new Error()
+		}
+		const selectors: string[] = []
+		const evaluate = async (script: string) => {
+			const child = command('eval', '--stdin', '--json')
+			const [{ stdout }] = await Promise.all([child, pipeline([script], child.child.stdin!, { signal })])
+			const result = JSON.parse(stdout)
+			if (result.data?.confirmation_required) return 'pending'
+			return result.data?.result
+		}
+		let configured = false
+		let passwordMarker = mode === 'signup' ? randomBytes(10).toString('hex') : undefined
+		if (mode !== 'signup') {
+			const opened: string[] = []
+			let email: string | undefined
+			for (let attempt = 0; attempt < 18; attempt++) {
+				if (attempt) await delay(250, undefined, { signal })
+				const marker = randomBytes(10).toString('hex')
+				const step = await evaluate(signInStep(actual.href, opened, submitted, marker, email))
+				if (step === 'wait' || step === 'filled') continue
+				if (step === 'verification') return handoff('Email or code verification required.')
+				if (step === 'challenge' || step === 'external')
+					return handoff('The site requires an interactive sign-in or verification step.')
+				if (step === 'review')
+					return handoff('The page may create an account or accept terms. Review it before continuing.')
+				if (step === 'pending') return handoff('Browser approval pending.')
+				if (step === 'ambiguous')
+					return handoff('Several sign-in forms match. Choose the intended form manually.')
+				if (step === 'password' || step === 'multi-password') {
+					passwordMarker = marker
+					configured = step === 'password' && mode === 'configured' && !submitted && !opened.length
+					break
+				}
+				if (step === 'address' && !email && !submitted) {
+					if (await browserRestricted(cwd, 'email')) return handoff('Browser settings require manual email entry.')
+					const { stdout } = await run(op, ['item', 'get', p.item, '--vault', p.vault, '--format=json'], {
+						...options,
+						timeout: 30_000,
+					})
+					const item = JSON.parse(stdout)
+					if (
+						item.category !== 'LOGIN' ||
+						!item.urls?.some((site: { href: string }) => webURL(site.href)?.origin === expected.origin)
+					)
+						throw new Error()
+					const address = item.fields.find((field: { purpose: string }) => field.purpose === 'USERNAME')?.value
+					if (!text(address) || !/^[^\s@]+@[^\s@]+$/.test(address))
+						return handoff('No saved email address is available.')
+					email = address
+					continue
+				}
+				if (submitted || !['login', 'email', 'send'].includes(step)) break
+				if (step === 'send') {
+					if (!email) throw new Error()
+					submitted = true
+					email = undefined
+				} else opened.push(step)
+				const click = await command('click', `[data-amp-signin="${marker}"]`, '--json')
+				const response = JSON.parse(click.stdout)
+				if (response.data?.confirmation_required) return handoff('Browser approval pending.')
+				if (!response.success) throw new Error()
+			}
+		}
+		if (!configured) {
+			if (!passwordMarker) throw new Error()
+			const ready = await evaluate(checkForm(expected.origin, passwordMarker, mode !== 'signup', submitted))
+			if (ready === 'pending') return pending
+			if (ready !== true) throw new Error()
+			for (const field of Object.keys(formSelectors))
+				selectors.push(`--${field}-selector`, `[data-amp-credential="${passwordMarker}-${field}"]`)
+		}
+		signal.throwIfAborted()
+		// A password-provider failure is no longer a pending email step.
+		submitted = false
+		const auth = await run(
+			'agent-browser',
+			[
+				...args,
+				'auth',
+				'login',
+				profile,
+				'--credential-provider',
+				'amp-op',
+				'--item',
+				profile,
+				'--no-navigate',
+				'--url',
+				p.url,
+				...selectors,
+				'--json',
+			],
+			{
+				...options,
+				env: { ...env, AGENT_BROWSER_PLUGINS: JSON.stringify(plugins) },
+			},
+		)
+		const result = JSON.parse(auth.stdout)
+		if (result.data?.confirmation_required) return pending
+		if (!result.success || result.data?.loggedIn !== true) throw new Error()
+		if (mode !== 'signup') {
+			await delay(350, undefined, { signal })
+			const state = await evaluate(afterPassword).catch(() => 'unknown')
+			if (state === 'challenge' || state === 'verification')
+				return handoff('The site requires additional verification after the password step.')
+		}
+	} catch {
+		if (submitted && !signal.aborted)
+			return handoff('Email step attempted. Check the browser for verification or an error.')
+		const cleanup = { cwd, env, timeout: 5000 }
+		// Disconnecting alone leaves the failed form in shared Desktop Chrome.
+		if (native) await run('agent-browser', [...args, 'tab', 'close'], cleanup).catch(() => {})
+		await run('agent-browser', [...args, 'close'], cleanup).catch(() => {})
+		throw new Error(
+			'Browser sign-in could not be confirmed. Check the account, login path and 1Password access before retrying.',
+		)
+	}
+	return `Submitted the form. Continue with ${browser}, verify the result, and close the session when finished. Ask the user to complete any remaining challenge.`
+}
+
+async function useCLI(p: Extract<Profile, { command: string[] }>, signal: AbortSignal, op: string) {
+	signal.throwIfAborted()
+	const { cwd, env } = childEnvironment()
 	try {
 		const { stdout } = await run(op, ['read', '--no-newline', p.stdin], {
-			env: vaultLogin ? serviceEnv() : process.env,
+			env: usesAmpVault(p) ? serviceEnv() : process.env,
 			encoding: 'buffer',
 			timeout: 30_000,
 			signal,
