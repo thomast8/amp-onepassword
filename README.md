@@ -4,6 +4,14 @@ An independent [Amp plugin](https://ampcode.com/docs/plugin-api) for browser sig
 
 With the service account connected, Amp can sign in without prompting for existing and new website Logins in the dedicated `Amp` vault. **Only put accounts in this vault that agents may use unattended.** Creating a new Login still requires human confirmation. In multiplayer, a human contributor can also confirm. The tools never ask for or return a password.
 
+## Sign-in architecture
+
+Use existing API or CLI access first. For browser work, check the signed-in account before asking 1Password for a login. Each row below shows a separate path.
+
+![An authorized CLI or a signed-in browser can skip the vault. For a new login, the plugin passes one vault field to a preset CLI command or fills a matching HTTPS form in the browser.](architecture.svg)
+
+An **Amp Profile** carries browser sign-ins between Orbs. A **1Password profile** selects a saved login or CLI command. The plugin never switches Amp Profiles. The service decides which actions the account can perform and whether you need to complete another verification step.
+
 ## Install
 
 Review the code before connecting a vault. From a trusted project root, copy the whole directory plugin, including the credential provider:
@@ -17,7 +25,16 @@ amp plugins list
 
 Choose **Reload Configuration** in Amp or start a new thread. For future project Orbs, commit `.amp/plugins/onepassword` to the project. For a personal installation across projects, copy the same files into `onepassword/` in your User Plugins repository instead. Run `amp plugins repositories` to find it. Install only one copy per environment.
 
-To run the tests, use `bun test` from the cloned repository. The tests use fixtures and require no vault access.
+## Run the tests
+
+Run `bun test` from the clone for the default suite. To exercise the plugin and credential provider in a real browser, run `bun run integration.ts` separately on Linux. Install Bun, Node.js 20+, `agent-browser` (tested with 0.38.1), Google Chrome or Chromium, OpenSSL and `certutil` (`libnss3-tools` on Debian and Ubuntu) on `PATH`.
+
+The browser tests use a temporary home, a local HTTPS site and synthetic credentials. They need no Amp account or 1Password vault.
+
+- **Signed out, no Profile:** the plugin submits the login once. The account page survives a reload, and a separate client still receives HTTP 401.
+- **Already signed in:** a disposable Chrome instance simulates an attached Profile. The plugin opens a pinned tab, reuses the session without reading the password or resubmitting the form, and leaves the original tab unchanged.
+
+These tests cover browser behavior locally. They do not test cloud sync between Orbs, live vault access or third-party challenges.
 
 ## Set up a trusted Orb
 
